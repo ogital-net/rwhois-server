@@ -28,6 +28,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use rwhois::handler::QueryHandler;
 use rwhois::query::Query;
+use rwhois::session::Session;
 use rwhois::wire::response::ResponseWriter;
 use rwhois::{Result, Server};
 
@@ -35,11 +36,13 @@ struct Echo;
 impl QueryHandler for Echo {
     fn handle<'a>(
         &'a self,
+        _session: &'a Session,
         q: &'a Query,
         out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, Result<()>> {
         async move {
             out.record_attr("echo", "query", &q.raw);
+            out.blank_line();
             Ok(())
         }
         .boxed()

@@ -2,27 +2,30 @@
 //!
 //! ABNF (RFC 2167 §3.4):
 //! ```text
-//! rwhois-query     = [class-name space] query crlf
-//! query            = query-string / attribute-query / query bin-boolean query
-//! query-char       = <any-char, except """, space, tab>
-//! quoted-query-char= query-char / space / tab / "
-//! query-string     = ["*"] 1*query-char ["*"] /
-//!                    """ ["*"] 1*quoted-query-char ["*"] """
-//! attribute-query  = attribute-name "=" query-string
-//! bin-boolean      = "and" / "or"
+//! rwhois-query      = [class-name space] query crlf
+//! query             = query-string / attribute-query / query bin-boolean query
+//! query-char        = <any-char, except """, space, tab>
+//! quoted-query-char = query-char / space / tab / "
+//! query-string      = ["*"] 1*query-char ["*"] /
+//!                     """ ["*"] 1*quoted-query-char ["*"] """
+//! attribute-query   = attribute-name "=" query-string
+//! bin-boolean       = "and" / "or"
 //! ```
 //!
-//! The `class-name` prefix is ambiguous against a bare query-string at parse
-//! time (a `class-name` is just `1*id-char`). Disambiguation requires a class
-//! table, which the wire layer doesn't have — so [`Query::parse`] does **not**
-//! split off a leading class. Use [`Query::with_class_if`] to apply a
-//! consumer-supplied class predicate after parsing.
+//! Because `and` and `or` are the only combinators between query terms, an
+//! optional leading `class-name` is unambiguous at parse time: if the input
+//! begins with a bare `1*id-char` token (other than `and`/`or`) followed by
+//! whitespace and another token that is not `and`/`or`, that leading token is
+//! parsed into [`Query::class`]. Handlers should validate `query.class` against
+//! their known classes and return [`ResponseCode::INVALID_CLASS`] (341) if
+//! unknown.
 //!
-//! In addition to the ABNF, this parser accepts the `attr!=value` operator
-//! found in the reference C parser (`ref/rwhoisd/mkdb/parse.{l,y}`).
+//! In addition to the strict RFC ABNF, this parser accepts the `attr!=value`
+//! operator found in the reference C parser (`ref/rwhoisd/mkdb/parse.{l,y}`).
 //!
 //! Boolean operators are case-insensitive and left-associative with equal
-//! precedence (no parentheses are defined by the RFC).
+//! precedence (no parentheses are defined by the RFC). Quoted strings may carry
+//! leading/trailing `*` wildcards inside the quotes per RFC §3.4.
 
 use std::fmt;
 
@@ -32,8 +35,6 @@ use crate::{Error, ResponseCode};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     /// Optional leading class scope (`domain example.com` → `Some("domain")`).
-    /// Always `None` when produced by [`Query::parse`]; a higher layer may
-    /// populate it via [`Query::with_class_if`].
     pub class: Option<String>,
     /// Top-level expression.
     pub expr: Expr,
@@ -77,25 +78,26 @@ pub enum Term {
 /// A query value, possibly wildcarded or quoted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Value {
-    /// Decoded text content (without surrounding quotes or wildcard `*`s).
+    /// Decoded text content (without surrounding quotes or leading/trailing
+    /// wildcard `*`s).
     pub text: String,
-    /// Match style derived from leading/trailing `*` and quoting.
+    /// Match style derived from leading/trailing `*`.
     pub kind: ValueKind,
+    /// Whether the value was enclosed in double quotes on the wire.
+    pub quoted: bool,
 }
 
 /// Match style for a [`Value`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueKind {
-    /// Exact match.
+    /// Exact match (`foo` or `"foo"`).
     Exact,
-    /// `foo*` — prefix match.
+    /// Prefix match (`foo*` or `"foo*"`).
     Prefix,
-    /// `*foo` — suffix match.
+    /// Suffix match (`*foo` or `"*foo"`).
     Suffix,
-    /// `*foo*` — substring match.
+    /// Substring match (`*foo*` or `"*foo*"`).
     Substring,
-    /// Quoted literal — match exactly, including any embedded `*`.
-    Quoted,
 }
 
 // --------------------------------------------------------------------------
@@ -108,7 +110,8 @@ impl Query {
     /// # Errors
     /// Returns [`Error::Protocol`] with [`ResponseCode::INVALID_QUERY_SYNTAX`]
     /// (350) when the input is empty, contains an unterminated quoted string,
-    /// has a missing value after `=` / `!=`, or has stray trailing input.
+    /// has a missing value after `=` / `!=`, uses invalid boolean syntax, or
+    /// has stray trailing input.
     pub fn parse(input: &str) -> crate::Result<Self> {
         let raw = input.to_owned();
         let trimmed = input.trim();
@@ -119,6 +122,7 @@ impl Query {
             ));
         }
         let mut p = Parser::new(trimmed);
+        let class = p.try_leading_class();
         let expr = p.parse_expr()?;
         p.skip_ws();
         if !p.eof() {
@@ -127,65 +131,7 @@ impl Query {
                 format!("unexpected trailing input: {:?}", &p.input[p.pos..]),
             ));
         }
-        Ok(Query {
-            class: None,
-            expr,
-            raw,
-        })
-    }
-
-    /// If `is_class(token)` accepts the first bare token of the query, lift
-    /// that token into [`Self::class`] and replace the leaf with the rest.
-    /// Returns `self` unchanged when the leading expression isn't a single
-    /// bare unquoted [`Term::Value`].
-    #[must_use]
-    pub fn with_class_if<F: Fn(&str) -> bool>(mut self, is_class: F) -> Self {
-        // Walk to the leftmost leaf; if it's a bare exact value AND
-        // `is_class(text)` is true AND there is more to the right, set
-        // `self.class` and drop that leaf.
-        if let Expr::Term(Term::Value(Value {
-            text,
-            kind: ValueKind::Exact,
-        })) = &self.expr
-        {
-            // Single-leaf query: a bare class with no rest doesn't make sense
-            // as a class-restricted query, so don't lift it.
-            if is_class(text) {
-                // No-op for single-leaf queries (no right-hand side).
-                return self;
-            }
-        }
-        if let Some((
-            Term::Value(Value {
-                text,
-                kind: ValueKind::Exact,
-            }),
-            rest,
-        )) = split_leading_term(&self.expr)
-        {
-            if is_class(&text) {
-                self.class = Some(text);
-                self.expr = rest;
-            }
-        }
-        self
-    }
-}
-
-/// Split off the leftmost term in a left-associative AND/OR tree, returning
-/// `(leftmost_term, rest_expr)`. Returns `None` if the expression is a single
-/// term.
-fn split_leading_term(e: &Expr) -> Option<(Term, Expr)> {
-    match e {
-        Expr::Term(_) => None,
-        Expr::And(l, r) => if let Expr::Term(t) = l.as_ref() { Some((t.clone(), (**r).clone())) } else {
-            let (t, new_l) = split_leading_term(l)?;
-            Some((t, Expr::And(Box::new(new_l), r.clone())))
-        },
-        Expr::Or(l, r) => if let Expr::Term(t) = l.as_ref() { Some((t.clone(), (**r).clone())) } else {
-            let (t, new_l) = split_leading_term(l)?;
-            Some((t, Expr::Or(Box::new(new_l), r.clone())))
-        },
+        Ok(Query { class, expr, raw })
     }
 }
 
@@ -193,6 +139,14 @@ impl fmt::Display for Query {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.raw)
     }
+}
+
+fn is_ws(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn is_bool_keyword(s: &str) -> bool {
+    s.eq_ignore_ascii_case("and") || s.eq_ignore_ascii_case("or")
 }
 
 struct Parser<'a> {
@@ -215,7 +169,7 @@ impl<'a> Parser<'a> {
 
     fn skip_ws(&mut self) {
         while let Some(c) = self.peek() {
-            if c == ' ' || c == '\t' {
+            if is_ws(c) {
                 self.pos += c.len_utf8();
             } else {
                 break;
@@ -223,34 +177,75 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Try to consume a literal `kw` (case-insensitive) **only** if it is
-    /// followed by whitespace or EOF. Restores `pos` on failure.
-    fn try_keyword(&mut self, kw: &str) -> bool {
-        let start = self.pos;
+    /// Peek whether the current position starts with a boolean keyword (`and`
+    /// or `or`, case-insensitive) followed by whitespace or EOF.
+    fn peek_bool_keyword(&self) -> bool {
         let rest = &self.input[self.pos..];
-        if rest.len() < kw.len() {
-            return false;
+        for kw in ["and", "or"] {
+            if rest.len() >= kw.len() && rest[..kw.len()].eq_ignore_ascii_case(kw) {
+                let next = rest[kw.len()..].chars().next();
+                if next.is_none_or(is_ws) {
+                    return true;
+                }
+            }
         }
-        if !rest[..kw.len()].eq_ignore_ascii_case(kw) {
+        false
+    }
+
+    /// Try to consume an optional leading `class-name` before `query`.
+    ///
+    /// Succeeds iff the input begins with a bare `1*id-char` token (not `and`
+    /// or `or`), followed immediately by whitespace, followed by another token
+    /// that is NOT `and` or `or`.
+    fn try_leading_class(&mut self) -> Option<String> {
+        let save = self.pos;
+        let token = self.consume_id_chars();
+        if token.is_empty() || is_bool_keyword(&token) {
+            self.pos = save;
+            return None;
+        }
+        // Must be followed by whitespace (not `=`, `!=`, `*`, `"`, or EOF).
+        if !self.peek().is_some_and(is_ws) {
+            self.pos = save;
+            return None;
+        }
+        self.skip_ws();
+        if self.eof() || self.peek_bool_keyword() {
+            self.pos = save;
+            return None;
+        }
+        Some(token)
+    }
+
+    /// Try to consume a boolean keyword (`and` or `or`, case-insensitive)
+    /// followed by whitespace or EOF.
+    fn try_keyword(&mut self, kw: &str) -> bool {
+        let rest = &self.input[self.pos..];
+        if rest.len() < kw.len() || !rest[..kw.len()].eq_ignore_ascii_case(kw) {
             return false;
         }
         let after = &rest[kw.len()..];
-        let next = after.chars().next();
-        if next.is_some_and(|c| c != ' ' && c != '\t') {
+        if after.chars().next().is_some_and(|c| !is_ws(c)) {
             return false;
         }
         self.pos += kw.len();
-        // require at least one whitespace after the keyword (unless EOF)
-        if !after.is_empty() {
-            self.skip_ws();
-        }
-        // sanity: rewind on lookahead failure not needed since we already
-        // matched.
-        let _ = start; // suppress unused-binding lint in release
+        self.skip_ws();
         true
     }
 
-    /// expr := term (("and"|"or") term)*
+    /// Ensure the just-parsed token ends cleanly at whitespace or EOF.
+    fn expect_token_boundary(&self) -> crate::Result<()> {
+        match self.peek() {
+            None => Ok(()),
+            Some(c) if is_ws(c) => Ok(()),
+            Some(c) => Err(Error::protocol(
+                ResponseCode::INVALID_QUERY_SYNTAX,
+                format!("unexpected character {c:?} after token"),
+            )),
+        }
+    }
+
+    /// `expr := term (("and" | "or") term)*`
     fn parse_expr(&mut self) -> crate::Result<Expr> {
         self.skip_ws();
         let mut lhs = Expr::Term(self.parse_term()?);
@@ -259,25 +254,20 @@ impl<'a> Parser<'a> {
             if self.eof() {
                 break;
             }
-            let save = self.pos;
             if self.try_keyword("and") {
                 let rhs = self.parse_term()?;
                 lhs = Expr::And(Box::new(lhs), Box::new(Expr::Term(rhs)));
                 continue;
             }
-            self.pos = save;
             if self.try_keyword("or") {
                 let rhs = self.parse_term()?;
                 lhs = Expr::Or(Box::new(lhs), Box::new(Expr::Term(rhs)));
                 continue;
             }
-            self.pos = save;
-            // No boolean operator — the grammar allows multi-token queries
-            // implicitly meaning AND? RFC says AND/OR are the only combiners.
-            // The reference C parser uses an implicit AND when two query
-            // terms are juxtaposed. We do the same for interop.
-            let rhs = self.parse_term()?;
-            lhs = Expr::And(Box::new(lhs), Box::new(Expr::Term(rhs)));
+            return Err(Error::protocol(
+                ResponseCode::INVALID_QUERY_SYNTAX,
+                format!("expected 'and' or 'or' before {:?}", &self.input[self.pos..]),
+            ));
         }
         Ok(lhs)
     }
@@ -292,10 +282,18 @@ impl<'a> Parser<'a> {
         }
         // Quoted bare value?
         if self.peek() == Some('"') {
-            return Ok(Term::Value(self.parse_quoted_value()?));
+            let val = self.parse_quoted_value()?;
+            self.expect_token_boundary()?;
+            return Ok(Term::Value(val));
         }
-        // Try `attr=…` / `attr!=…`. We need to look ahead for `=` or `!=`
-        // before any whitespace.
+        // Reject leading operator with missing attribute name (`=foo`, `!=foo`).
+        if self.peek() == Some('=') || self.input[self.pos..].starts_with("!=") {
+            return Err(Error::protocol(
+                ResponseCode::INVALID_QUERY_SYNTAX,
+                "missing attribute name before operator",
+            ));
+        }
+        // Try `attr=…` / `attr!=…`.
         let start = self.pos;
         let token = self.consume_id_chars();
         if !token.is_empty() {
@@ -321,21 +319,30 @@ impl<'a> Parser<'a> {
         }
         // Otherwise it's a bare query-string. Rewind and parse as such.
         self.pos = start;
-        Ok(Term::Value(self.parse_query_string()?))
+        let val = self.parse_query_string()?;
+        if val.kind == ValueKind::Exact && is_bool_keyword(&val.text) {
+            return Err(Error::protocol(
+                ResponseCode::INVALID_QUERY_SYNTAX,
+                format!("unexpected boolean keyword {:?}", val.text),
+            ));
+        }
+        Ok(Term::Value(val))
     }
 
     fn parse_value_after_op(&mut self) -> crate::Result<Value> {
-        if self.eof() {
+        if self.eof() || self.peek().is_some_and(is_ws) {
             return Err(Error::protocol(
                 ResponseCode::INVALID_QUERY_SYNTAX,
                 "missing value after operator",
             ));
         }
-        if self.peek() == Some('"') {
-            self.parse_quoted_value()
+        let val = if self.peek() == Some('"') {
+            self.parse_quoted_value()?
         } else {
-            self.parse_query_string()
-        }
+            self.parse_query_string()?
+        };
+        self.expect_token_boundary()?;
+        Ok(val)
     }
 
     fn consume_id_chars(&mut self) -> String {
@@ -352,46 +359,24 @@ impl<'a> Parser<'a> {
 
     /// Unquoted `["*"] 1*query-char ["*"]`.
     fn parse_query_string(&mut self) -> crate::Result<Value> {
-        let leading_star = if self.peek() == Some('*') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
         let start = self.pos;
         while let Some(c) = self.peek() {
-            // query-char excludes '"', space, tab. We additionally stop at
-            // a trailing '*' so we can split it off.
-            if c == '"' || c == ' ' || c == '\t' {
+            if is_ws(c) {
                 break;
+            }
+            if c == '"' {
+                return Err(Error::protocol(
+                    ResponseCode::INVALID_QUERY_SYNTAX,
+                    "unexpected quote inside unquoted query string",
+                ));
             }
             self.pos += c.len_utf8();
         }
-        let mut text = self.input[start..self.pos].to_owned();
-        let trailing_star = text.ends_with('*');
-        if trailing_star {
-            text.pop();
-        }
-        if text.is_empty() {
-            return Err(Error::protocol(
-                ResponseCode::INVALID_QUERY_SYNTAX,
-                "empty query string",
-            ));
-        }
-        let kind = match (leading_star, trailing_star) {
-            (false, false) => ValueKind::Exact,
-            (false, true) => ValueKind::Prefix,
-            (true, false) => ValueKind::Suffix,
-            (true, true) => ValueKind::Substring,
-        };
-        Ok(Value { text, kind })
+        split_wildcards(&self.input[start..self.pos], false)
     }
 
-    /// `""" ["*"] 1*quoted-query-char ["*"] """`. The value is taken
-    /// verbatim except the surrounding quotes; embedded `*` characters do
-    /// **not** become wildcards (they're literal). Quoted values always have
-    /// `kind = Quoted` per RFC §3.4 wording (clients must not infer wildcards
-    /// from a quoted string).
+    /// Quoted `""" ["*"] 1*quoted-query-char ["*"] """` (RFC 2167 §3.4).
+    /// Leading and/or trailing `*` inside the quotes select wildcard matching.
     fn parse_quoted_value(&mut self) -> crate::Result<Value> {
         debug_assert_eq!(self.peek(), Some('"'));
         self.pos += 1;
@@ -408,16 +393,44 @@ impl<'a> Parser<'a> {
                 "unterminated quoted string",
             ));
         }
-        let text = self.input[start..self.pos].to_owned();
+        let inner = &self.input[start..self.pos];
         self.pos += 1; // closing quote
-        if text.is_empty() {
+        if inner.is_empty() {
             return Err(Error::protocol(
                 ResponseCode::INVALID_QUERY_SYNTAX,
                 "empty quoted string",
             ));
         }
-        Ok(Value { text, kind: ValueKind::Quoted })
+        split_wildcards(inner, true)
     }
+}
+
+fn split_wildcards(raw: &str, quoted: bool) -> crate::Result<Value> {
+    let (leading_star, rest) = match raw.strip_prefix('*') {
+        Some(r) => (true, r),
+        None => (false, raw),
+    };
+    let (trailing_star, text) = match rest.strip_suffix('*') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    if text.is_empty() {
+        return Err(Error::protocol(
+            ResponseCode::INVALID_QUERY_SYNTAX,
+            "empty query string",
+        ));
+    }
+    let kind = match (leading_star, trailing_star) {
+        (false, false) => ValueKind::Exact,
+        (false, true) => ValueKind::Prefix,
+        (true, false) => ValueKind::Suffix,
+        (true, true) => ValueKind::Substring,
+    };
+    Ok(Value {
+        text: text.to_owned(),
+        kind,
+        quoted,
+    })
 }
 
 #[cfg(test)]
@@ -425,7 +438,11 @@ mod tests {
     use super::*;
 
     fn val_exact(s: &str) -> Value {
-        Value { text: s.into(), kind: ValueKind::Exact }
+        Value {
+            text: s.into(),
+            kind: ValueKind::Exact,
+            quoted: false,
+        }
     }
 
     #[test]
@@ -444,6 +461,7 @@ mod tests {
             Expr::Term(Term::Value(Value {
                 text: "foo".into(),
                 kind: ValueKind::Prefix,
+                quoted: false,
             }))
         );
         let q = Query::parse("*foo").unwrap();
@@ -452,6 +470,7 @@ mod tests {
             Expr::Term(Term::Value(Value {
                 text: "foo".into(),
                 kind: ValueKind::Suffix,
+                quoted: false,
             }))
         );
         let q = Query::parse("*foo*").unwrap();
@@ -460,30 +479,31 @@ mod tests {
             Expr::Term(Term::Value(Value {
                 text: "foo".into(),
                 kind: ValueKind::Substring,
+                quoted: false,
             }))
         );
     }
 
     #[test]
-    fn parses_quoted_value_with_spaces() {
+    fn parses_quoted_value_with_spaces_and_wildcards() {
         let q = Query::parse(r#""hello world""#).unwrap();
         assert_eq!(
             q.expr,
             Expr::Term(Term::Value(Value {
                 text: "hello world".into(),
-                kind: ValueKind::Quoted,
+                kind: ValueKind::Exact,
+                quoted: true,
             }))
         );
-    }
 
-    #[test]
-    fn quoted_stars_are_literal() {
-        let q = Query::parse(r#""*foo*""#).unwrap();
+        // RFC 2167 §3.4: `""" ["*"] 1*quoted-query-char ["*"] """`
+        let q = Query::parse(r#""*Acme Corp*""#).unwrap();
         assert_eq!(
             q.expr,
             Expr::Term(Term::Value(Value {
-                text: "*foo*".into(),
-                kind: ValueKind::Quoted,
+                text: "Acme Corp".into(),
+                kind: ValueKind::Substring,
+                quoted: true,
             }))
         );
     }
@@ -514,14 +534,16 @@ mod tests {
     #[test]
     fn attribute_eq_with_quoted_value() {
         // RFC 2167 §3.3.7 example: contact Last-Name="Beeblebrox"
-        let q = Query::parse(r#"Last-Name="Beeblebrox""#).unwrap();
+        let q = Query::parse(r#"contact Last-Name="Beeblebrox""#).unwrap();
+        assert_eq!(q.class.as_deref(), Some("contact"));
         assert_eq!(
             q.expr,
             Expr::Term(Term::AttrEq {
                 attr: "Last-Name".into(),
                 value: Value {
                     text: "Beeblebrox".into(),
-                    kind: ValueKind::Quoted,
+                    kind: ValueKind::Exact,
+                    quoted: true,
                 },
             })
         );
@@ -531,6 +553,7 @@ mod tests {
     fn boolean_and_or_left_associative() {
         // RFC 2167 §3.4 example: "ibm and jubliana*"
         let q = Query::parse("ibm and jubliana*").unwrap();
+        assert!(q.class.is_none());
         assert_eq!(
             q.expr,
             Expr::And(
@@ -538,11 +561,13 @@ mod tests {
                 Box::new(Expr::Term(Term::Value(Value {
                     text: "jubliana".into(),
                     kind: ValueKind::Prefix,
+                    quoted: false,
                 }))),
             )
         );
 
         let q = Query::parse("a or b and c").unwrap();
+        assert!(q.class.is_none());
         // left-associative, equal precedence
         assert_eq!(
             q.expr,
@@ -557,7 +582,21 @@ mod tests {
     }
 
     #[test]
-    fn boolean_keywords_are_case_insensitive() {
+    fn boolean_keywords_are_case_insensitive_and_not_confused_with_class() {
+        let q = Query::parse("domain OR foo").unwrap();
+        assert!(q.class.is_none());
+        assert_eq!(
+            q.expr,
+            Expr::Or(
+                Box::new(Expr::Term(Term::Value(val_exact("domain")))),
+                Box::new(Expr::Term(Term::Value(val_exact("foo")))),
+            )
+        );
+
+        let q = Query::parse("domain AND foo").unwrap();
+        assert!(q.class.is_none());
+        assert!(matches!(q.expr, Expr::And(_, _)));
+
         let q = Query::parse("a AND b OR c").unwrap();
         match q.expr {
             Expr::Or(l, _) => assert!(matches!(*l, Expr::And(_, _))),
@@ -566,66 +605,57 @@ mod tests {
     }
 
     #[test]
-    fn implicit_and_for_juxtaposed_tokens() {
-        // The reference C parser treats `domain rwhois.net` as
-        // class=domain, value=rwhois.net. Our wire-level parser doesn't know
-        // about classes; it just produces an implicit AND of two terms.
+    fn leading_class_prefix_is_parsed_cleanly() {
         let q = Query::parse("domain rwhois.net").unwrap();
-        match q.expr {
-            Expr::And(l, r) => {
-                assert!(matches!(*l, Expr::Term(Term::Value(_))));
-                assert!(matches!(*r, Expr::Term(Term::Value(_))));
-            }
-            other => panic!("unexpected {other:?}"),
+        assert_eq!(q.class.as_deref(), Some("domain"));
+        assert_eq!(q.expr, Expr::Term(Term::Value(val_exact("rwhois.net"))));
+
+        let q = Query::parse("domain ibm and jubliana*").unwrap();
+        assert_eq!(q.class.as_deref(), Some("domain"));
+        assert!(matches!(q.expr, Expr::And(_, _)));
+
+        // Single bare token is a query value, not a class.
+        let q = Query::parse("domain").unwrap();
+        assert!(q.class.is_none());
+        assert_eq!(q.expr, Expr::Term(Term::Value(val_exact("domain"))));
+    }
+
+    #[test]
+    fn rejects_invalid_syntax() {
+        for bad in [
+            "",
+            "    ",
+            r#""abc"#,
+            r#""""#,
+            "*",
+            "**",
+            r#""*""#,
+            r#""**""#,
+            "foo=",
+            "foo!=",
+            "=foo",
+            "!=foo",
+            "foo bar baz",
+            r#""foo" bar"#,
+            r#"foo"bar""#,
+            r#""foo"bar"#,
+            "and foo",
+            "or foo",
+            "foo and",
+            "foo or",
+            "foo and or bar",
+            "a=1 b=2",
+        ] {
+            assert!(
+                Query::parse(bad).is_err(),
+                "expected syntax error for {bad:?}"
+            );
         }
     }
 
     #[test]
-    fn class_lift_lifts_when_predicate_matches() {
-        // domain example.com → class=domain, expr=value(example.com)
-        let q = Query::parse("domain example.com")
-            .unwrap()
-            .with_class_if(|t| t == "domain");
-        assert_eq!(q.class.as_deref(), Some("domain"));
-        assert_eq!(q.expr, Expr::Term(Term::Value(val_exact("example.com"))));
-    }
-
-    #[test]
-    fn class_lift_does_not_lift_single_term_query() {
-        // A bare `domain` alone is just a query for "domain", not a class
-        // scope with no body.
-        let q = Query::parse("domain").unwrap().with_class_if(|t| t == "domain");
-        assert!(q.class.is_none());
-    }
-
-    #[test]
-    fn class_lift_does_not_lift_when_predicate_rejects() {
-        let q = Query::parse("foo bar")
-            .unwrap()
-            .with_class_if(|t| t == "domain");
-        assert!(q.class.is_none());
-    }
-
-    #[test]
-    fn rejects_empty_input() {
-        assert!(Query::parse("").is_err());
-        assert!(Query::parse("    ").is_err());
-    }
-
-    #[test]
-    fn rejects_unterminated_quote() {
-        assert!(Query::parse(r#""abc"#).is_err());
-    }
-
-    #[test]
-    fn rejects_lone_star() {
-        assert!(Query::parse("*").is_err());
-        assert!(Query::parse("**").is_err());
-    }
-
-    #[test]
-    fn rejects_attr_with_missing_value() {
-        assert!(Query::parse("foo=").is_err());
-        assert!(Query::parse("foo!=").is_err());
+    fn allows_quoted_boolean_keywords_as_values() {
+        let q = Query::parse(r#"foo and "or""#).unwrap();
+        assert!(matches!(q.expr, Expr::And(_, _)));
     }
 }

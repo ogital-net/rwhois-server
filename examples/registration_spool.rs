@@ -1,16 +1,16 @@
 //! Registration spool: implements the `-register on … -register off` flow
 //! (RFC 2167 §3.3.9).
 //!
-//! Demonstrates the three-call lifecycle of [`RegisterHandler`]:
+//! Demonstrates the per-session [`RegisterHandler`] / [`RegistrationSpool`]
+//! lifecycle:
 //!
-//! 1. `begin(action, email, args)` when `-register on …` arrives;
-//! 2. `accept_line(line)` for each spooled line;
-//! 3. `finish(out)` when `-register off` arrives — which can push a
-//!    `%register` block back to the client.
-//!
-//! Per-connection mutable state lives behind a `Mutex`; in real code you'd
-//! want one inner state per session, e.g. by storing a `Slab` keyed off
-//! the peer addr or by giving each connection its own handler clone.
+//! 1. `RegisterHandler::begin(session, action, email, args)` creates a fresh
+//!    per-connection [`RegistrationSpool`] when `-register on …` arrives;
+//! 2. `RegistrationSpool::accept_line(line)` receives each spooled line
+//!    exclusively for that connection (no cross-client interleaving);
+//! 3. `RegistrationSpool::finish(out)` commits the registration when
+//!    `-register off` arrives — or `Drop` cleans up if the peer disconnects
+//!    early.
 //!
 //! Run:
 //! ```bash
@@ -27,32 +27,35 @@
 //! ```
 
 use std::env;
-use std::sync::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use rwhois::Server;
-use rwhois::handler::{QueryHandler, RegisterHandler};
+use rwhois::handler::{QueryHandler, RegisterAction, RegisterHandler, RegistrationSpool};
 use rwhois::query::Query;
+use rwhois::session::Session;
 use rwhois::wire::response::{ResponseWriter, Tag};
 
 #[derive(Default)]
-struct Spool {
-    inner: Mutex<Inner>,
+struct SpoolFactory {
+    next_id: Arc<AtomicU64>,
 }
 
-#[derive(Default)]
-struct Inner {
-    action: String,
+struct InFlightSpool {
+    session_id: u64,
+    action: RegisterAction,
     email: String,
     lines: Vec<String>,
-    next_id: u64,
+    next_id: Arc<AtomicU64>,
 }
 
 struct Stub;
 impl QueryHandler for Stub {
     fn handle<'a>(
         &'a self,
+        _session: &'a Session,
         _q: &'a Query,
         _out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {
@@ -60,48 +63,52 @@ impl QueryHandler for Stub {
     }
 }
 
-impl RegisterHandler for Spool {
+impl RegisterHandler for SpoolFactory {
     fn begin<'a>(
         &'a self,
-        action: &'a str,
+        session: &'a Session,
+        action: RegisterAction,
         email: &'a str,
         _args: &'a str,
-    ) -> BoxFuture<'a, rwhois::Result<()>> {
+    ) -> BoxFuture<'a, rwhois::Result<Box<dyn RegistrationSpool>>> {
+        let next_id = Arc::clone(&self.next_id);
+        let session_id = session.id;
+        let email = email.to_owned();
         async move {
-            let mut g = self.inner.lock().unwrap();
-            g.action = action.to_owned();
-            g.email = email.to_owned();
-            g.lines.clear();
-            tracing::info!(action, email, "registration started");
-            Ok(())
+            tracing::info!(session_id, %action, %email, "registration started");
+            let spool: Box<dyn RegistrationSpool> = Box::new(InFlightSpool {
+                session_id,
+                action,
+                email,
+                lines: Vec::new(),
+                next_id,
+            });
+            Ok(spool)
         }
         .boxed()
     }
+}
 
-    fn accept_line<'a>(&'a self, line: &'a str) -> BoxFuture<'a, rwhois::Result<()>> {
-        async move {
-            self.inner.lock().unwrap().lines.push(line.to_owned());
-            Ok(())
-        }
-        .boxed()
+impl RegistrationSpool for InFlightSpool {
+    fn accept_line<'a>(&'a mut self, line: &'a str) -> BoxFuture<'a, rwhois::Result<()>> {
+        self.lines.push(line.to_owned());
+        async move { Ok(()) }.boxed()
     }
 
-    fn finish<'a>(&'a self, out: &'a mut ResponseWriter) -> BoxFuture<'a, rwhois::Result<()>> {
+    fn finish(self: Box<Self>, out: &mut ResponseWriter) -> BoxFuture<'_, rwhois::Result<()>> {
         async move {
-            let mut g = self.inner.lock().unwrap();
-            g.next_id += 1;
-            let id = g.next_id;
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::info!(
+                session_id = self.session_id,
                 id,
-                action = %g.action,
-                email = %g.email,
-                lines = g.lines.len(),
+                action = %self.action,
+                email = %self.email,
+                lines = self.lines.len(),
                 "registration committed"
             );
-            out.tagged(Tag::Register, &format!("Registration-ID:{id}"));
-            out.tagged(Tag::Register, &format!("Action:{}", g.action));
-            out.tagged(Tag::Register, &format!("Lines-Received:{}", g.lines.len()));
-            out.end_block(Tag::Register);
+            out.tagged(Tag::Register, &format!("ID:{id}.register.example.com"));
+            out.tagged(Tag::Register, &format!("Action:{}", self.action));
+            out.tagged(Tag::Register, &format!("Lines-Received:{}", self.lines.len()));
             Ok(())
         }
         .boxed()
@@ -116,7 +123,7 @@ async fn main() -> rwhois::Result<()> {
     Server::builder()
         .hostname("register.example.com")
         .query_handler(Stub)
-        .register_handler(Spool::default())
+        .register_handler(SpoolFactory::default())
         .bind(addr)
         .await?
         .serve()

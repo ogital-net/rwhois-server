@@ -13,6 +13,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use rwhois::handler::QueryHandler;
 use rwhois::query::Query;
+use rwhois::session::Session;
 use rwhois::wire::response::ResponseWriter;
 use rwhois::{ResponseCode, Server};
 
@@ -21,6 +22,7 @@ struct AlwaysEmpty;
 impl QueryHandler for AlwaysEmpty {
     fn handle<'a>(
         &'a self,
+        _session: &'a Session,
         _q: &'a Query,
         _out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {

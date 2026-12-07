@@ -144,15 +144,39 @@ pub struct ResponseWriter {
     buf: BytesMut,
 }
 
+/// Append `s` to `dst`, neutralizing embedded CR/LF bytes so a handler value
+/// cannot inject extra protocol lines (`\r` is dropped, `\n` becomes a space).
+fn put_sanitized(dst: &mut BytesMut, s: &str) {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
+        dst.put_slice(bytes);
+        return;
+    }
+    for &b in bytes {
+        match b {
+            b'\r' => {}
+            b'\n' => dst.put_u8(b' '),
+            other => dst.put_u8(other),
+        }
+    }
+}
+
+/// True iff `s` is a non-empty RFC 2167 `1*id-char` (`alpha / digit / "_" / "-"`).
+fn is_id_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 impl ResponseWriter {
     /// Create an empty writer.
-    #[must_use] 
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Borrow the accumulated bytes (without consuming).
-    #[must_use] 
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf
     }
@@ -163,15 +187,18 @@ impl ResponseWriter {
     }
 
     /// True iff nothing has been written yet.
-    #[must_use] 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
     /// Append a raw, untagged line (e.g. a `class:attr:value` record line).
+    ///
+    /// Embedded `\r` bytes are stripped and `\n` bytes are replaced with spaces
+    /// so caller data cannot inject extra protocol lines.
     pub fn raw_line(&mut self, line: &str) {
         self.buf.reserve(line.len() + CRLF.len());
-        self.buf.put_slice(line.as_bytes());
+        put_sanitized(&mut self.buf, line);
         self.buf.put_slice(CRLF);
     }
 
@@ -190,7 +217,7 @@ impl ResponseWriter {
         self.buf.put_slice(prefix.as_bytes());
         if !body.is_empty() {
             self.buf.put_u8(b' ');
-            self.buf.put_slice(body.as_bytes());
+            put_sanitized(&mut self.buf, body);
         }
         self.buf.put_slice(CRLF);
     }
@@ -232,15 +259,15 @@ impl ResponseWriter {
             needed += 2; // ';X'
         }
         self.buf.reserve(needed);
-        self.buf.put_slice(class.as_bytes());
+        put_sanitized(&mut self.buf, class);
         self.buf.put_u8(b':');
-        self.buf.put_slice(attr.as_bytes());
+        put_sanitized(&mut self.buf, attr);
         if let Some(t) = ty {
             self.buf.put_u8(b';');
             self.buf.put_u8(t.as_char() as u8);
         }
         self.buf.put_u8(b':');
-        self.buf.put_slice(value.as_bytes());
+        put_sanitized(&mut self.buf, value);
         self.buf.put_slice(CRLF);
     }
 
@@ -257,15 +284,16 @@ impl ResponseWriter {
     /// Emit a `%X-<name> <body>` extension line (RFC 2167 §3.3.15).
     ///
     /// A blank `body` produces `%X-<name>` (the conventional end-of-block
-    /// terminator for an extension). The `name` is written verbatim.
+    /// terminator for an extension). The `name` is written verbatim (sanitized
+    /// of CR/LF).
     pub fn x_ext(&mut self, name: &str, body: &str) {
         self.buf
             .reserve(3 + name.len() + 1 + body.len() + CRLF.len());
         self.buf.put_slice(b"%X-");
-        self.buf.put_slice(name.as_bytes());
+        put_sanitized(&mut self.buf, name);
         if !body.is_empty() {
             self.buf.put_u8(b' ');
-            self.buf.put_slice(body.as_bytes());
+            put_sanitized(&mut self.buf, body);
         }
         self.buf.put_slice(CRLF);
     }
@@ -276,12 +304,28 @@ impl ResponseWriter {
 /// RFC 2167 §3.1.9: `error-response = "%error" space error-code space
 /// error-text`. `error-code` is rendered as a 3-digit zero-padded decimal.
 pub fn write_error(out: &mut BytesMut, code: ResponseCode, extra: Option<&str>) {
-    let header = format!("%error {:03} {}", code.code, code.message);
-    out.reserve(header.len() + CRLF.len() + extra.map_or(0, |e| e.len() + 2));
-    out.put_slice(header.as_bytes());
-    if let Some(extra) = extra.filter(|s| !s.is_empty()) {
-        out.put_slice(b": ");
-        out.put_slice(extra.as_bytes());
+    let extra = extra.filter(|s| !s.is_empty());
+    let prefix = format!("%error {:03}", code.code);
+    out.reserve(
+        prefix.len()
+            + 1
+            + code.message.len()
+            + extra.map_or(0, |e| e.len() + 2)
+            + CRLF.len(),
+    );
+    out.put_slice(prefix.as_bytes());
+    if code.message.is_empty() {
+        if let Some(extra) = extra {
+            out.put_u8(b' ');
+            put_sanitized(out, extra);
+        }
+    } else {
+        out.put_u8(b' ');
+        put_sanitized(out, code.message);
+        if let Some(extra) = extra {
+            out.put_slice(b": ");
+            put_sanitized(out, extra);
+        }
     }
     out.put_slice(CRLF);
 }
@@ -368,13 +412,19 @@ pub struct ReferralUrl {
 
 impl ReferralUrl {
     /// Parse a referral URL of the form `rwhois://host:port/auth-area=AREA`.
-    #[must_use] 
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         let rest = s.strip_prefix("rwhois://")?;
         let (hostport, rest) = rest.split_once('/')?;
         let (host, port) = hostport.rsplit_once(':')?;
+        if host.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let port: u16 = port.parse().ok()?;
         let auth_area = rest.strip_prefix("auth-area=")?;
+        if auth_area.is_empty() {
+            return None;
+        }
         Some(Self {
             host: host.to_owned(),
             port,
@@ -398,18 +448,22 @@ pub struct RecordLine {
 
 impl RecordLine {
     /// Parse a single record line. Returns `None` if the line doesn't match
-    /// the dump format (i.e. it isn't `class:attr[;type]:value`).
-    #[must_use] 
+    /// the dump format (i.e. it isn't `class:attr[;type]:value`, where `class`
+    /// and `attr` are valid RFC 2167 `1*id-char` tokens).
+    #[must_use]
     pub fn parse(line: &str) -> Option<Self> {
         if line.starts_with('%') || line.is_empty() {
             return None;
         }
         let (class, rest) = line.split_once(':')?;
         let (attr_with_type, value) = rest.split_once(':')?;
-        if class.is_empty() || attr_with_type.is_empty() {
+        if !is_id_token(class) {
             return None;
         }
         let (attribute, ty) = if let Some((a, t)) = attr_with_type.split_once(';') {
+            if !is_id_token(a) {
+                return None;
+            }
             let mut chars = t.chars();
             let c = chars.next()?;
             if chars.next().is_some() {
@@ -417,6 +471,9 @@ impl RecordLine {
             }
             (a.to_owned(), Some(TypeChar::from_char(c)?))
         } else {
+            if !is_id_token(attr_with_type) {
+                return None;
+            }
             (attr_with_type.to_owned(), None)
         };
         Some(Self {
@@ -733,11 +790,34 @@ mod tests {
     #[test]
     fn parse_freeform_for_x_directive_output() {
         // RFC 2167 §3.3.15: -X-* output is `*any-char crlf` — anything that
-        // is neither a tagged line nor a record line falls through here.
+        // is neither a tagged line nor a valid `id-char:id-char:value` record
+        // falls through here (including timestamps with colons).
         match ResponseLine::parse("hello world") {
             ResponseLine::FreeForm(s) => assert_eq!(s, "hello world"),
             other => panic!("unexpected {other:?}"),
         }
+        match ResponseLine::parse("Mon Jan 6 13:21:20 EST 1997") {
+            ResponseLine::FreeForm(s) => assert_eq!(s, "Mon Jan 6 13:21:20 EST 1997"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(RecordLine::parse("domain:;I:val").is_none());
+    }
+
+    #[test]
+    fn referral_url_rejects_empty_host_or_area() {
+        assert!(ReferralUrl::parse("rwhois://:4321/auth-area=.").is_none());
+        assert!(ReferralUrl::parse("rwhois://host:4321/auth-area=").is_none());
+    }
+
+    #[test]
+    fn writer_sanitizes_embedded_crlf() {
+        let mut w = ResponseWriter::new();
+        w.record_attr("person", "Address", "123 Main\r\n%ok");
+        assert_eq!(w.as_bytes(), b"person:Address:123 Main %ok\r\n");
+
+        let mut buf = BytesMut::new();
+        write_error(&mut buf, ResponseCode::MISC_DIAGNOSTIC, Some("details\r\nhere"));
+        assert_eq!(&buf[..], b"%error 560 details here\r\n");
     }
 
     // ---- round trip ----

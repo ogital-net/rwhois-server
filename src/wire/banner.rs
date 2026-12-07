@@ -46,6 +46,13 @@ impl Version {
             None => (rest, None),
         };
         let (maj, min) = verpart.split_once('.')?;
+        if maj.is_empty()
+            || min.is_empty()
+            || !maj.bytes().all(|b| b.is_ascii_digit())
+            || !min.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
         let major: u32 = maj.parse().ok()?;
         let minor: u32 = min.parse().ok()?;
         let capability = match cappart {
@@ -83,10 +90,14 @@ impl Capability {
     }
 
     /// Parse `<6hex>:<2hex>`.
-    #[must_use] 
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         let (r, e) = s.split_once(':')?;
-        if r.len() != 6 || e.len() != 2 {
+        if r.len() != 6
+            || e.len() != 2
+            || !r.bytes().all(|b| b.is_ascii_hexdigit())
+            || !e.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         let response_id = u32::from_str_radix(r, 16).ok()?;
@@ -152,6 +163,9 @@ impl Banner {
         let mut iter = body.splitn(3, ' ');
         let version_list = iter.next()?;
         let hostname = iter.next()?;
+        if hostname.is_empty() {
+            return None;
+        }
         let implementation = iter.next().map(str::to_owned).filter(|s| !s.is_empty());
 
         let mut versions = Vec::new();
@@ -185,7 +199,7 @@ mod tests {
         let b = Banner::single(
             1,
             5,
-            Capability::new(0x00ffff, 0x00),
+            Capability::new(0x0000_ffff, 0x00),
             "master.rwhois.net",
             Some("(Network Solutions V-1.5)".into()),
         );
@@ -206,7 +220,7 @@ mod tests {
         assert_eq!(parsed.versions[0].minor, 5);
         assert_eq!(
             parsed.versions[0].capability,
-            Some(Capability::new(0x00ffff, 0x00))
+            Some(Capability::new(0x0000_ffff, 0x00))
         );
         assert_eq!(parsed.hostname, "master.rwhois.net");
         assert_eq!(
@@ -224,7 +238,7 @@ mod tests {
         assert_eq!(b.versions[0], Version::new(1, 0, None));
         assert_eq!(
             b.versions[1],
-            Version::new(1, 5, Some(Capability::new(0x00ffff, 0x00)))
+            Version::new(1, 5, Some(Capability::new(0x0000_ffff, 0x00)))
         );
         assert_eq!(b.hostname, "rs.internic.net");
     }
@@ -240,6 +254,7 @@ mod tests {
     fn rejects_non_banner_line() {
         assert!(Banner::parse("%ok").is_none());
         assert!(Banner::parse("%rwhois ").is_none());
+        assert!(Banner::parse("%rwhois V-1.5:00ffff:00 ").is_none());
     }
 
     #[test]
@@ -247,11 +262,14 @@ mod tests {
         assert!(Version::parse("V-1.5:zzzzzz:00").is_none());
         assert!(Version::parse("V-1.5:00ff:00").is_none()); // wrong response_id len
         assert!(Version::parse("V-1.5:00ffff:0").is_none()); // wrong extra_id len
+        assert!(Version::parse("V-+1.5:00ffff:00").is_none());
+        assert!(Version::parse("V-1.5:+0ffff:00").is_none());
+        assert!(Version::parse("V-1.5:00ffff:+0").is_none());
     }
 
     #[test]
     fn capability_displays_zero_padded() {
         assert_eq!(Capability::new(0x1, 0x0).to_string(), "000001:00");
-        assert_eq!(Capability::new(0xffffff, 0xff).to_string(), "ffffff:ff");
+        assert_eq!(Capability::new(0x00ff_ffff, 0xff).to_string(), "ffffff:ff");
     }
 }

@@ -16,6 +16,7 @@
 //! use futures::future::BoxFuture;
 //! use rwhois::handler::QueryHandler;
 //! use rwhois::query::Query;
+//! use rwhois::session::Session;
 //! use rwhois::wire::response::ResponseWriter;
 //! use rwhois::{Result, Server};
 //!
@@ -23,11 +24,13 @@
 //! impl QueryHandler for Echo {
 //!     fn handle<'a>(
 //!         &'a self,
+//!         _session: &'a Session,
 //!         q: &'a Query,
 //!         out: &'a mut ResponseWriter,
 //!     ) -> BoxFuture<'a, Result<()>> {
 //!         async move {
 //!             out.record_attr("echo", "query", &q.raw);
+//!             out.blank_line();
 //!             Ok(())
 //!         }
 //!         .boxed()
@@ -72,6 +75,12 @@ pub use wire::code::ResponseCode;
 /// Mirrors `MAX_LINE` in the reference C implementation
 /// (`ref/rwhoisd/common/defines.h`).
 pub const MAX_LINE: usize = 512;
+
+/// Major protocol version advertised in the `%rwhois` banner.
+pub const PROTOCOL_MAJOR: u32 = 1;
+
+/// Minor protocol version advertised in the `%rwhois` banner.
+pub const PROTOCOL_MINOR: u32 = 5;
 
 /// Protocol version advertised in the `%rwhois` banner.
 ///

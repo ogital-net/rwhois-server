@@ -1,14 +1,16 @@
 //! Top-level [`Server`] type and builder.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::codec::Framed;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
@@ -32,6 +34,15 @@ use crate::{Error, MAX_LINE, Result};
 /// [`ServerBuilder::max_connections`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
+/// Default timeout applied to outbound socket writes.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum concurrent tasks writing `501` capacity-rejection notices.
+const MAX_CONCURRENT_REJECTS: usize = 64;
+
+/// Timeout for writing a `501` capacity-rejection notice before dropping the socket.
+const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Builder for [`Server`].
 pub struct ServerBuilder {
     directives: Registry,
@@ -44,9 +55,15 @@ pub struct ServerBuilder {
     referral: Option<Arc<dyn ReferralProvider>>,
     auth: Option<Arc<dyn AuthHandler>>,
     idle_timeout: Duration,
+    write_timeout: Duration,
     max_line: usize,
     max_connections: usize,
+    default_hit_limit: usize,
+    max_hit_limit: Option<usize>,
     hostname: String,
+    implementation: Option<String>,
+    contact: String,
+    object_count: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 impl std::fmt::Debug for ServerBuilder {
@@ -54,9 +71,14 @@ impl std::fmt::Debug for ServerBuilder {
         f.debug_struct("ServerBuilder")
             .field("directives", &self.directives)
             .field("idle_timeout", &self.idle_timeout)
+            .field("write_timeout", &self.write_timeout)
             .field("max_line", &self.max_line)
             .field("max_connections", &self.max_connections)
+            .field("default_hit_limit", &self.default_hit_limit)
+            .field("max_hit_limit", &self.max_hit_limit)
             .field("hostname", &self.hostname)
+            .field("implementation", &self.implementation)
+            .field("contact", &self.contact)
             .finish_non_exhaustive()
     }
 }
@@ -76,9 +98,15 @@ impl ServerBuilder {
             referral: None,
             auth: None,
             idle_timeout: Duration::from_secs(120),
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_line: MAX_LINE,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            default_hit_limit: 0,
+            max_hit_limit: None,
             hostname: "localhost".to_owned(),
+            implementation: Some("(rwhois rust server)".to_owned()),
+            contact: String::new(),
+            object_count: None,
         }
     }
 
@@ -89,10 +117,59 @@ impl ServerBuilder {
         self
     }
 
+    /// Implementation string advertised at the end of the `%rwhois` banner
+    /// (default `"(rwhois rust server)"`). Pass `None` to omit it.
+    #[must_use]
+    pub fn implementation(mut self, imp: Option<impl Into<String>>) -> Self {
+        self.implementation = imp.map(Into::into);
+        self
+    }
+
+    /// Server contact email reported by `-status contact:…` (RFC 2167 §3.3.13).
+    #[must_use]
+    pub fn contact(mut self, email: impl Into<String>) -> Self {
+        self.contact = email.into();
+        self
+    }
+
+    /// Callback returning the server's total object count for `-status objects:…`
+    /// (RFC 2167 §3.3.13). Defaults to `0` if unset.
+    #[must_use]
+    pub fn object_count<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        self.object_count = Some(Arc::new(f));
+        self
+    }
+
+    /// Default hit limit assigned to new sessions (`0` = unlimited).
+    #[must_use]
+    pub fn default_hit_limit(mut self, limit: usize) -> Self {
+        self.default_hit_limit = limit;
+        self
+    }
+
+    /// Maximum hit limit accepted by `-limit N` (`None` = unbounded).
+    /// When set, `-limit` rejects `0` or values above the ceiling with
+    /// `331 Invalid Limit`.
+    #[must_use]
+    pub fn max_hit_limit(mut self, ceiling: Option<usize>) -> Self {
+        self.max_hit_limit = ceiling;
+        self
+    }
+
     /// Override the per-line idle timeout (default 120s).
     #[must_use]
     pub fn idle_timeout(mut self, d: Duration) -> Self {
         self.idle_timeout = d;
+        self
+    }
+
+    /// Override the outbound write timeout (default 30s).
+    #[must_use]
+    pub fn write_timeout(mut self, d: Duration) -> Self {
+        self.write_timeout = d;
         self
     }
 
@@ -105,8 +182,8 @@ impl ServerBuilder {
 
     /// Cap the number of in-flight connections the accept loop will run
     /// concurrently. New TCP connections beyond the cap are accepted and
-    /// then immediately closed (after a `503` is written) until capacity
-    /// frees up.
+    /// immediately closed (after writing the `%rwhois` banner and
+    /// `%error 501 Service Not Available`) until capacity frees up.
     ///
     /// Defaults to [`DEFAULT_MAX_CONNECTIONS`]. Setting `n = 0` disables
     /// the cap (unbounded).
@@ -130,7 +207,7 @@ impl ServerBuilder {
         self
     }
 
-    /// Required: the query handler.
+    /// Optional: the query handler.
     #[must_use]
     pub fn query_handler<H: QueryHandler>(mut self, h: H) -> Self {
         self.query = Some(Arc::new(h));
@@ -214,7 +291,13 @@ impl ServerBuilder {
         ServerContext {
             directives: self.directives,
             hostname: self.hostname,
+            implementation: self.implementation,
+            contact: self.contact,
+            object_count: self.object_count,
+            default_hit_limit: self.default_hit_limit,
+            max_hit_limit: self.max_hit_limit,
             idle_timeout: self.idle_timeout,
+            write_timeout: self.write_timeout,
             max_line: self.max_line,
             query: self.query,
             class: self.class,
@@ -231,6 +314,20 @@ impl ServerBuilder {
 impl Default for ServerBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Panic-safe guard tracking active connection tasks for graceful shutdown.
+struct ActiveGuard {
+    count: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
     }
 }
 
@@ -274,8 +371,9 @@ impl Server {
     /// Run the accept loop forever.
     ///
     /// # Errors
-    /// Returns an [`Error::Io`] if the listener's `accept()` fails fatally.
-    /// Per-connection errors are logged but do not abort the accept loop.
+    /// Returns an [`Error::Io`] if the listener encounters an unrecoverable
+    /// error. Per-connection and transient accept errors are logged without
+    /// aborting the accept loop.
     pub async fn serve(self) -> Result<()> {
         self.serve_with_shutdown(std::future::pending::<()>()).await
     }
@@ -284,13 +382,15 @@ impl Server {
     ///
     /// On shutdown:
     /// 1. The listener stops accepting new connections.
-    /// 2. In-flight connection tasks are awaited before returning, so the
+    /// 2. Idle connections are signalled to close cleanly; in-flight requests
+    ///    finish before closing.
+    /// 3. All active connection tasks are awaited before returning, so the
     ///    caller can safely drop any application state once `serve_with_shutdown`
     ///    completes.
     ///
     /// # Errors
-    /// Returns an [`Error::Io`] if the listener's `accept()` fails fatally
-    /// before `shutdown` resolves.
+    /// Returns an [`Error::Io`] if the listener encounters an unrecoverable
+    /// error before `shutdown` resolves.
     pub async fn serve_with_shutdown<S>(self, shutdown: S) -> Result<()>
     where
         S: std::future::Future<Output = ()> + Send,
@@ -300,9 +400,11 @@ impl Server {
             ctx,
             conn_limit,
         } = self;
-        // Track in-flight tasks so we can drain on shutdown.
-        let drain = Arc::new(Semaphore::new(0));
-        let mut spawned: u32 = 0;
+
+        let active_count = Arc::new(AtomicUsize::new(0));
+        let drain_notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let reject_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS));
 
         tokio::pin!(shutdown);
         loop {
@@ -310,9 +412,19 @@ impl Server {
                 accept = listener.accept() => {
                     let (stream, peer) = match accept {
                         Ok(v) => v,
+                        Err(e) if is_transient_accept_error(&e) => {
+                            debug!(error = %e, "transient accept error");
+                            continue;
+                        }
                         Err(e) => {
-                            error!(error = %e, "accept failed");
-                            return Err(e.into());
+                            warn!(error = %e, "accept error; backing off briefly");
+                            tokio::select! {
+                                () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                                () = &mut shutdown => {
+                                    info!(active = active_count.load(Ordering::Acquire), "shutdown signalled, draining connections");
+                                    break;
+                                }
+                            }
                         }
                     };
                     let permit = if let Some(sem) = conn_limit.as_ref() {
@@ -320,72 +432,155 @@ impl Server {
                             Some(p)
                         } else {
                             debug!(%peer, "rejecting: connection cap reached");
-                            tokio::spawn(async move {
-                                let mut buf = BytesMut::new();
-                                write_error(
-                                    &mut buf,
-                                    ResponseCode::SERVICE_NOT_AVAILABLE,
-                                    Some("server at capacity"),
-                                );
-                                let mut s = stream;
-                                let _ = s.write_all(&buf).await;
-                                let _ = s.shutdown().await;
-                            });
+                            reject_at_capacity(stream, &ctx, &reject_sem);
                             continue;
                         }
                     } else {
                         None
                     };
+
+                    let session = Session::new(peer);
+                    let session_id = session.id;
                     let ctx = Arc::clone(&ctx);
-                    let drain_handle = Arc::clone(&drain);
-                    let span = info_span!("rwhois", %peer);
-                    spawned = spawned.saturating_add(1);
-                    tokio::spawn(async move {
-                        let _permit = permit; // hold for connection lifetime
-                        match run_connection(stream, peer, ctx).await {
-                            Ok(()) => debug!("connection closed"),
-                            Err(Error::IdleTimeout) => debug!("connection idle-timeout"),
-                            Err(e) => warn!(error = %e, "connection ended with error"),
+                    let rx = shutdown_rx.clone();
+                    active_count.fetch_add(1, Ordering::AcqRel);
+                    let guard = ActiveGuard {
+                        count: Arc::clone(&active_count),
+                        notify: Arc::clone(&drain_notify),
+                    };
+                    let span = info_span!("rwhois", session_id, %peer);
+                    tokio::spawn(
+                        async move {
+                            let _guard = guard;
+                            let _permit = permit; // hold for connection lifetime
+                            match run_connection(stream, session, ctx, rx).await {
+                                Ok(()) => debug!("connection closed"),
+                                Err(Error::IdleTimeout) => debug!("connection idle-timeout"),
+                                Err(e) => warn!(error = %e, "connection ended with error"),
+                            }
                         }
-                        drain_handle.add_permits(1);
-                    }.instrument(span));
+                        .instrument(span),
+                    );
                 }
                 () = &mut shutdown => {
-                    info!(spawned, "shutdown signalled, draining connections");
+                    info!(
+                        active = active_count.load(Ordering::Acquire),
+                        "shutdown signalled, draining connections"
+                    );
                     break;
                 }
             }
         }
-        if spawned > 0 {
-            let _ = drain.acquire_many(spawned).await;
+
+        // Notify idle connection tasks to exit cleanly, then wait for all
+        // active tasks to finish.
+        let _ = shutdown_tx.send(true);
+        loop {
+            let notified = drain_notify.notified();
+            if active_count.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
         }
         info!("server shut down cleanly");
         Ok(())
     }
 }
 
+fn reject_at_capacity(
+    mut stream: TcpStream,
+    ctx: &ServerContext,
+    reject_sem: &Arc<Semaphore>,
+) {
+    let Ok(rej_permit) = Arc::clone(reject_sem).try_acquire_owned() else {
+        return;
+    };
+    let banner_line = ctx.banner().to_line();
+    tokio::spawn(async move {
+        let _rej = rej_permit;
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(banner_line.as_bytes());
+        buf.extend_from_slice(crate::codec::CRLF);
+        write_error(
+            &mut buf,
+            ResponseCode::SERVICE_NOT_AVAILABLE,
+            Some("server at capacity"),
+        );
+        let _ = tokio::time::timeout(REJECT_WRITE_TIMEOUT, async {
+            let _ = stream.write_all(&buf).await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+    });
+}
+
+fn is_transient_accept_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
 async fn run_connection(
     stream: TcpStream,
-    peer: SocketAddr,
+    mut session: Session,
     ctx: Arc<ServerContext>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let codec = RwhoisCodec::with_max_line(ctx.max_line);
     let mut framed = Framed::new(stream, codec);
-    let mut session = Session::new(peer);
     session.idle_timeout = ctx.idle_timeout;
+    session.hit_limit = ctx.default_hit_limit;
 
     // Banner (RFC 2167 §3.1.9).
-    framed.send(ctx.banner().to_line()).await?;
+    send_line(&mut framed, ctx.banner().to_line(), ctx.write_timeout).await?;
 
     loop {
-        let line = match tokio::time::timeout(session.idle_timeout, framed.next()).await {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
+        let next_item = tokio::select! {
+            res = tokio::time::timeout(session.idle_timeout, framed.next()) => res,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+
+        let line = match next_item {
             Ok(Some(Ok(line))) => line,
+            Ok(Some(Err(Error::LineTooLong { max }))) => {
+                let mut buf = BytesMut::new();
+                write_error(
+                    &mut buf,
+                    ResponseCode::INVALID_QUERY_SYNTAX,
+                    Some(&format!("line exceeded maximum length of {max} bytes")),
+                );
+                let _ = send_buf(&mut framed, buf, ctx.write_timeout).await;
+                return Err(Error::LineTooLong { max });
+            }
+            Ok(Some(Err(Error::Protocol { code, message }))) => {
+                let mut buf = BytesMut::new();
+                write_error(&mut buf, code, Some(&message));
+                send_buf(&mut framed, buf, ctx.write_timeout).await?;
+                if code.is_fatal() {
+                    return Ok(());
+                }
+                continue;
+            }
             Ok(Some(Err(e))) => return Err(e),
             Ok(None) => return Ok(()), // EOF
             Err(_) => {
                 let mut buf = BytesMut::new();
                 write_error(&mut buf, ResponseCode::IDLE_TIME_EXCEEDED, None);
-                let _ = framed.get_mut().write_all(&buf).await;
+                let _ = send_buf(&mut framed, buf, ctx.write_timeout).await;
                 return Err(Error::IdleTimeout);
             }
         };
@@ -396,23 +591,30 @@ async fn run_connection(
         let outcome = dispatch(&ctx, &mut session, req, &mut out).await;
 
         let mut buf = out.take();
+        let mut fatal = false;
         match outcome {
             Ok(Outcome::Silent | Outcome::Handled) => {}
             Ok(Outcome::Ok) => write_ok(&mut buf),
             Ok(Outcome::Quit) => {
                 write_ok(&mut buf);
-                send_buf(&mut framed, buf).await?;
+                send_buf(&mut framed, buf, ctx.write_timeout).await?;
                 return Ok(());
             }
             Err(Error::Protocol { code, message }) => {
                 write_error(&mut buf, code, Some(&message));
+                fatal = code.is_fatal();
             }
             Err(e) => {
                 error!(error = %e, "handler error");
                 write_error(&mut buf, ResponseCode::UNIDENTIFIED_ERROR, None);
             }
         }
-        send_buf(&mut framed, buf).await?;
+        send_buf(&mut framed, buf, ctx.write_timeout).await?;
+
+        // RFC 2167 Appendix C: 5XX fatal errors must disconnect.
+        if fatal {
+            return Ok(());
+        }
 
         // Close after a non-directive query unless hold-connect is on.
         if !session.hold_connect && session.state == SessionState::Query && req_was_query {
@@ -438,7 +640,7 @@ async fn dispatch(
     match req {
         Request::Empty => Ok(Outcome::Silent),
         Request::Directive { name, args } => {
-            let Some(d) = ctx.directives.get(&name) else {
+            let Some(d) = ctx.directives.get(&name).filter(|d| d.is_enabled(ctx)) else {
                 return Err(Error::protocol(ResponseCode::DIRECTIVE_NOT_AVAILABLE, name));
             };
             let outcome = d.run(ctx, session, &args, out).await?;
@@ -449,37 +651,74 @@ async fn dispatch(
             })
         }
         Request::Query(line) => {
-            let Some(handler) = ctx.query.as_ref() else {
+            if ctx.query.is_none() && ctx.referral.is_none() {
                 return Err(Error::protocol(
                     ResponseCode::SERVICE_NOT_AVAILABLE,
                     "no query handler",
                 ));
-            };
+            }
             let q = Query::parse(&line)?;
-            handler.handle(&q, out).await?;
-            if let Some(refs) = ctx.referral.as_ref() {
-                refs.referrals(&q, out).await?;
+            let mut no_objects_err = None;
+            if let Some(handler) = ctx.query.as_ref() {
+                match handler.handle(session, &q, out).await {
+                    Ok(()) => {}
+                    Err(Error::Protocol { code, message })
+                        if code == ResponseCode::NO_OBJECTS_FOUND =>
+                    {
+                        no_objects_err = Some(Error::Protocol { code, message });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // RFC 2167 §3.3.4: when `-forward on` is active, the server must
+            // not return referrals.
+            if !session.forward {
+                if let Some(refs) = ctx.referral.as_ref() {
+                    refs.referrals(session, &q, out).await?;
+                }
+            }
+            if out.is_empty() {
+                return Err(no_objects_err
+                    .unwrap_or_else(|| Error::protocol(ResponseCode::NO_OBJECTS_FOUND, "")));
             }
             Ok(Outcome::Ok)
         }
         Request::Spool(line) => {
-            if let Some(reg) = ctx.register.as_ref() {
-                reg.accept_line(&line).await?;
+            if let Some(spool) = session.spool_mut() {
+                spool.accept_line(&line).await?;
                 Ok(Outcome::Silent)
             } else {
                 Err(Error::protocol(
-                    ResponseCode::REGISTRATION_NOT_AUTHORIZED,
-                    "registration not supported",
+                    ResponseCode::UNIDENTIFIED_ERROR,
+                    "no active registration spool",
                 ))
             }
         }
     }
 }
 
-async fn send_buf(framed: &mut Framed<TcpStream, RwhoisCodec>, buf: BytesMut) -> Result<()> {
+async fn send_line(
+    framed: &mut Framed<TcpStream, RwhoisCodec>,
+    line: String,
+    write_timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(write_timeout, framed.send(line)).await {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "write timeout").into()),
+    }
+}
+
+async fn send_buf(
+    framed: &mut Framed<TcpStream, RwhoisCodec>,
+    buf: BytesMut,
+    write_timeout: Duration,
+) -> Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
-    framed.get_mut().write_all(&buf).await?;
-    Ok(())
+    match tokio::time::timeout(write_timeout, framed.get_mut().write_all(&buf)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "write timeout").into()),
+    }
 }

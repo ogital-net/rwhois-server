@@ -13,9 +13,16 @@ pub struct ResponseCode {
 
 impl ResponseCode {
     /// Construct an arbitrary response code.
-    #[must_use] 
+    #[must_use]
     pub const fn new(code: u16, message: &'static str) -> Self {
         Self { code, message }
+    }
+
+    /// True for `5XX` fatal errors, after which RFC 2167 Appendix C mandates
+    /// disconnecting the client.
+    #[must_use]
+    pub const fn is_fatal(self) -> bool {
+        self.code >= 500 && self.code < 600
     }
 }
 
@@ -45,6 +52,7 @@ codes! {
     INVALID_LIMIT              = (331, "Invalid Limit");
     NOTHING_TO_TRANSFER        = (332, "Nothing To Transfer");
     NOT_MASTER                 = (333, "Not Master for Authority Area");
+    OBJECT_NOT_FOUND           = (336, "Object Not Found");
     INVALID_DIRECTIVE_SYNTAX   = (338, "Invalid Directive Syntax");
     INVALID_AUTH_AREA          = (340, "Invalid Authority Area");
     INVALID_CLASS              = (341, "Invalid Class");

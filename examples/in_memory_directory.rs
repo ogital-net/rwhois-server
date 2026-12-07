@@ -21,12 +21,12 @@
 //! ```
 
 use std::env;
-use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use rwhois::handler::{ClassProvider, QueryHandler, SoaProvider};
 use rwhois::query::{Expr, Query, Term, Value, ValueKind};
+use rwhois::session::Session;
 use rwhois::wire::response::{ResponseWriter, Tag};
 use rwhois::{ResponseCode, Server};
 
@@ -87,7 +87,7 @@ fn value_match(field: &str, v: &Value) -> bool {
     let f = field.to_ascii_lowercase();
     let needle = v.text.to_ascii_lowercase();
     match v.kind {
-        ValueKind::Exact | ValueKind::Quoted => f == needle,
+        ValueKind::Exact     => f == needle,
         ValueKind::Prefix    => f.starts_with(&needle),
         ValueKind::Suffix    => f.ends_with(&needle),
         ValueKind::Substring => f.contains(&needle),
@@ -97,10 +97,19 @@ fn value_match(field: &str, v: &Value) -> bool {
 impl QueryHandler for Directory {
     fn handle<'a>(
         &'a self,
+        session: &'a Session,
         q: &'a Query,
         out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {
         async move {
+            if let Some(c) = q.class.as_deref() {
+                if !["widget", "person"]
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(c))
+                {
+                    return Err(rwhois::Error::protocol(ResponseCode::INVALID_CLASS, c));
+                }
+            }
             let mut found = 0usize;
             for rec in RECORDS {
                 if let Some(c) = q.class.as_deref() {
@@ -109,9 +118,16 @@ impl QueryHandler for Directory {
                     }
                 }
                 if Self::matches(rec, &q.expr) {
+                    if session.hit_limit > 0 && found >= session.hit_limit {
+                        return Err(rwhois::Error::protocol(
+                            ResponseCode::EXCEEDED_MAX_OBJECTS,
+                            "",
+                        ));
+                    }
                     out.record_attr(rec.class, "id",    &rec.id.to_string());
                     out.record_attr(rec.class, "name",  rec.name);
                     out.record_attr(rec.class, "email", rec.email);
+                    out.blank_line();
                     found += 1;
                 }
             }
@@ -131,14 +147,16 @@ struct StaticSoa;
 impl SoaProvider for StaticSoa {
     fn list<'a>(
         &'a self,
+        _session: &'a Session,
         _areas: &'a [String],
         out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {
         async move {
-            out.tagged(Tag::Soa, "Authority-Area:example.com");
-            out.tagged(Tag::Soa, "Primary-Server:rwhois.example.com:4321");
-            out.tagged(Tag::Soa, "Hostmaster:hostmaster@example.com");
-            out.tagged(Tag::Soa, "Serial-Number:2026043001");
+            out.tagged(Tag::Soa, "authority:example.com");
+            out.tagged(Tag::Soa, "primary:rwhois.example.com:4321");
+            out.tagged(Tag::Soa, "hostmaster:hostmaster@example.com");
+            out.tagged(Tag::Soa, "serial:2026043001");
+            out.end_block(Tag::Soa);
             Ok(())
         }
         .boxed()
@@ -149,16 +167,19 @@ struct StaticClasses;
 impl ClassProvider for StaticClasses {
     fn list<'a>(
         &'a self,
+        _session: &'a Session,
         _area: &'a str,
         _classes: &'a [String],
         out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {
         async move {
-            for class in ["widget", "person"] {
-                out.tagged(Tag::Class, &format!("Class-Name:{class}"));
-                out.tagged(Tag::Class, "Attribute:id");
-                out.tagged(Tag::Class, "Attribute:name");
-                out.tagged(Tag::Class, "Attribute:email");
+            for (class, desc) in [
+                ("widget", "Widget objects"),
+                ("person", "Person objects"),
+            ] {
+                out.tagged(Tag::Class, &format!("{class}:description:{desc}"));
+                out.tagged(Tag::Class, &format!("{class}:version:20260430000000000"));
+                out.end_block(Tag::Class);
             }
             Ok(())
         }
@@ -179,16 +200,13 @@ async fn main() -> rwhois::Result<()> {
 
     Server::builder()
         .hostname("rwhois.example.com")
+        .contact("hostmaster@example.com")
+        .object_count(|| RECORDS.len() as u64)
         .query_handler(Directory)
         .soa_provider(StaticSoa)
         .class_provider(StaticClasses)
         .bind(addr)
         .await?
         .serve()
-        .await?;
-
-    // Hold a strong reference so RECORDS-style demo closures live for the
-    // lifetime of the server (no-op here; included to show the pattern).
-    let _keepalive: Arc<()> = Arc::new(());
-    Ok(())
+        .await
 }

@@ -81,23 +81,23 @@ impl Decoder for RwhoisCodec {
             let raw = src.split_to(newline_pos + 1);
             self.next_index = 0;
 
-            // Strip control characters (matches strip_control in the C ref).
-            // RFC 2167 §3.1.9 defines `any-char` as ASCII 1..127; any non-ASCII
-            // byte is a protocol error rather than something to silently
-            // re-encode, so reject 0x80..=0xff to keep the resulting `String`
-            // a faithful 1:1 representation of the line on the wire.
-            let mut out = String::with_capacity(line_end);
+            // Strip ASCII control characters (0x00..=0x1f except TAB, plus
+            // 0x7f DEL) to mirror `strip_control` in `ref/rwhoisd/common/strutil.c`.
+            // RFC 2167 §3.1.9 defines `any-char` as 1..255 (an 8-bit protocol),
+            // so valid UTF-8 sequences are preserved while invalid UTF-8 is
+            // rejected as a syntax error.
+            let mut filtered = Vec::with_capacity(line_end);
             for &b in &raw[..line_end] {
-                if b >= 0x80 {
-                    return Err(Error::protocol(
-                        crate::ResponseCode::INVALID_QUERY_SYNTAX,
-                        "non-ASCII byte in line",
-                    ));
-                }
-                if b == b'\t' || b >= 0x20 {
-                    out.push(b as char);
+                if b == b'\t' || (b >= 0x20 && b != 0x7f) {
+                    filtered.push(b);
                 }
             }
+            let out = String::from_utf8(filtered).map_err(|_| {
+                Error::protocol(
+                    crate::ResponseCode::INVALID_QUERY_SYNTAX,
+                    "invalid UTF-8 in line",
+                )
+            })?;
             let trimmed = out
                 .trim_matches(|c: char| c == ' ' || c == '\t')
                 .to_owned();
@@ -186,11 +186,11 @@ mod tests {
 
     #[test]
     fn strips_embedded_control_bytes_keeps_tab() {
-        // BEL (0x07) and NUL (0x00) are stripped; tab survives.
+        // BEL (0x07), NUL (0x00), and DEL (0x7f) are stripped; tab survives.
         let mut codec = RwhoisCodec::new();
-        let mut buf = BytesMut::from(&b"foo\x07\tbar\x00baz\n"[..]);
+        let mut buf = BytesMut::from(&b"foo\x07\tbar\x00baz\x7f!\n"[..]);
         let line = codec.decode(&mut buf).unwrap().unwrap();
-        assert_eq!(line, "foo\tbarbaz");
+        assert_eq!(line, "foo\tbarbaz!");
     }
 
     #[test]
@@ -222,11 +222,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_ascii_byte() {
+    fn accepts_valid_utf8_and_rejects_invalid_utf8() {
         let mut codec = RwhoisCodec::new();
         let mut buf = BytesMut::from(&b"foo\xc3\xa9bar\r\n"[..]);
+        let line = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(line, "fooébar");
+
+        let mut bad = BytesMut::from(&b"foo\xff\xfe\r\n"[..]);
         assert!(matches!(
-            codec.decode(&mut buf),
+            codec.decode(&mut bad),
             Err(Error::Protocol { .. })
         ));
     }

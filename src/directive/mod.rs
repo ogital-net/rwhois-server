@@ -31,11 +31,47 @@ pub enum DirectiveOutcome {
     Handled,
 }
 
-/// Capability bit advertised in the banner.
+/// Capability bitmask constants from RFC 2167 Appendix D.
 ///
-/// Mirrors the `CAP_*` macros in `ref/rwhoisd/common/directive_conf.h`.
+/// Mirrors `CAP_*` in `ref/rwhoisd/common/directive_conf.h`.
+pub mod cap {
+    /// `-class` directive (RFC 2167 §3.3.1).
+    pub const CLASS: u32 = 0x0000_0001;
+    /// `-directive` directive (RFC 2167 §3.3.2).
+    pub const DIRECTIVE: u32 = 0x0000_0002;
+    /// `-display` directive (RFC 2167 §3.3.3).
+    pub const DISPLAY: u32 = 0x0000_0004;
+    /// `-forward` directive (RFC 2167 §3.3.4).
+    pub const FORWARD: u32 = 0x0000_0008;
+    /// `-holdconnect` directive (RFC 2167 §3.3.5).
+    pub const HOLDCONNECT: u32 = 0x0000_0010;
+    /// `-limit` directive (RFC 2167 §3.3.6).
+    pub const LIMIT: u32 = 0x0000_0020;
+    /// `-notify` directive (RFC 2167 §3.3.7).
+    pub const NOTIFY: u32 = 0x0000_0040;
+    /// `-quit` directive (RFC 2167 §3.3.8).
+    pub const QUIT: u32 = 0x0000_0080;
+    /// `-register` directive (RFC 2167 §3.3.9).
+    pub const REGISTER: u32 = 0x0000_0100;
+    /// `-schema` directive (RFC 2167 §3.3.10).
+    pub const SCHEMA: u32 = 0x0000_0200;
+    /// `-security` directive (RFC 2167 §3.3.11).
+    pub const SECURITY: u32 = 0x0000_0400;
+    /// `-soa` directive (RFC 2167 §3.3.12).
+    pub const SOA: u32 = 0x0000_0800;
+    /// `-status` directive (RFC 2167 §3.3.13).
+    pub const STATUS: u32 = 0x0000_1000;
+    /// `-xfer` directive (RFC 2167 §3.3.14).
+    pub const XFER: u32 = 0x0000_2000;
+    /// Extended `-X-*` directive support (RFC 2167 §3.3.15).
+    pub const X: u32 = 0x0000_4000;
+}
+
+/// Capability bit contributed by a directive to the `%rwhois` banner.
+///
+/// See [`cap`] for the RFC 2167 Appendix D bit assignments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Capability(pub u32);
+pub struct CapabilityBit(pub u32);
 
 /// Trait implemented by directive handlers.
 ///
@@ -47,13 +83,25 @@ pub trait Directive: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
     /// Capability bit contributed to the banner.
-    fn capability(&self) -> Capability {
-        Capability(0)
+    fn capability(&self) -> CapabilityBit {
+        CapabilityBit(0)
     }
 
     /// Human-readable description (for `-directive`).
     fn description(&self) -> &'static str {
         ""
+    }
+
+    /// Whether this directive is enabled given the current server configuration.
+    ///
+    /// Provider-backed built-in directives (`-class`, `-schema`, `-soa`,
+    /// `-xfer`, `-register`, `-security`) override this to return `false` when
+    /// their corresponding provider has not been configured. Disabled
+    /// directives are omitted from the banner capability mask and from
+    /// `-directive` listings, and return `400 Directive Not Available` when
+    /// invoked.
+    fn is_enabled(&self, _ctx: &ServerContext) -> bool {
+        true
     }
 
     /// Execute. The session is mutable so directives can flip flags
@@ -86,13 +134,13 @@ impl std::fmt::Debug for Registry {
 
 impl Registry {
     /// Empty registry.
-    #[must_use] 
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Registry pre-populated with the protocol-level built-ins.
-    #[must_use] 
+    #[must_use]
     pub fn with_builtins() -> Self {
         let mut r = Self::new();
         builtin::register_all(&mut r);
@@ -114,7 +162,7 @@ impl Registry {
     }
 
     /// Look up by lowercased name.
-    #[must_use] 
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Directive>> {
         self.by_name.get(name).cloned()
     }
@@ -125,30 +173,46 @@ impl Registry {
     }
 
     /// Number of registered directives.
-    #[must_use] 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.by_name.len()
     }
 
     /// True iff no directives are registered.
-    #[must_use] 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_name.is_empty()
     }
 
-    /// OR'd capability bitmask of all registered directives — used to render
-    /// the banner's hex `00xxxx:00` field.
-    #[must_use] 
+    /// OR'd capability bitmask of all registered directives, ignoring
+    /// [`Directive::is_enabled`]. Prefer [`Self::capability_mask_for`] when a
+    /// [`ServerContext`] is available.
+    #[must_use]
     pub fn capability_mask(&self) -> u32 {
+        self.by_name.iter().fold(0u32, |acc, (name, d)| {
+            let x_bit = if name.starts_with("x-") { cap::X } else { 0 };
+            acc | d.capability().0 | x_bit
+        })
+    }
+
+    /// OR'd capability bitmask of all directives currently enabled in `ctx` —
+    /// used to render the banner's hex `00xxxx:00` field.
+    #[must_use]
+    pub fn capability_mask_for(&self, ctx: &ServerContext) -> u32 {
         self.by_name
-            .values()
-            .fold(0u32, |acc, d| acc | d.capability().0)
+            .iter()
+            .filter(|(_, d)| d.is_enabled(ctx))
+            .fold(0u32, |acc, (name, d)| {
+                let x_bit = if name.starts_with("x-") { cap::X } else { 0 };
+                acc | d.capability().0 | x_bit
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Server;
 
     #[test]
     fn builtins_registered() {
@@ -175,8 +239,23 @@ mod tests {
     }
 
     #[test]
-    fn capability_mask_is_or_of_bits() {
+    fn capability_mask_matches_rfc_appendix_d() {
         let r = Registry::with_builtins();
-        assert!(r.capability_mask() != 0);
+        // All 14 standard optional directives (bits 0..=13; -rwhois has no bit,
+        // -X-* is only set when an extension directive is registered).
+        assert_eq!(r.capability_mask(), 0x0000_3fff);
+
+        // With no optional providers registered, only the always-enabled
+        // built-ins are advertised in the banner capability mask.
+        let ctx = Server::builder().into_context();
+        let expected_minimal = cap::DIRECTIVE
+            | cap::DISPLAY
+            | cap::FORWARD
+            | cap::HOLDCONNECT
+            | cap::LIMIT
+            | cap::NOTIFY
+            | cap::QUIT
+            | cap::STATUS;
+        assert_eq!(ctx.capability_mask(), expected_minimal);
     }
 }

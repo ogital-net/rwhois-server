@@ -46,7 +46,7 @@ domain:Server;I:hst-2.rwhois.net\r\n\
     assert_eq!(banner.versions.len(), 1);
     assert_eq!(
         banner.versions[0].capability,
-        Some(Capability::new(0x00ffff, 0x00))
+        Some(Capability::new(0x0000_ffff, 0x00))
     );
 
     // Lines 1..=7 are records.
@@ -188,22 +188,26 @@ fn rfc_3_1_5_info_block() {
 fn rfc_3_4_query_examples_parse_correctly() {
     // RFC 2167 §3.4: `ibm and jubliana*`.
     let q = Query::parse("ibm and jubliana*").unwrap();
+    assert!(q.class.is_none());
     assert_eq!(
         q.expr,
         Expr::And(
             Box::new(Expr::Term(Term::Value(Value {
                 text: "ibm".into(),
                 kind: ValueKind::Exact,
+                quoted: false,
             }))),
             Box::new(Expr::Term(Term::Value(Value {
                 text: "jubliana".into(),
                 kind: ValueKind::Prefix,
+                quoted: false,
             }))),
         )
     );
 
     // RFC 2167 §3.4: attribute query example.
     let q = Query::parse("Domain-Name=konabo.com").unwrap();
+    assert!(q.class.is_none());
     assert_eq!(
         q.expr,
         Expr::Term(Term::AttrEq {
@@ -211,20 +215,14 @@ fn rfc_3_4_query_examples_parse_correctly() {
             value: Value {
                 text: "konabo.com".into(),
                 kind: ValueKind::Exact,
+                quoted: false,
             },
         })
     );
 
-    // RFC 2167 §3.3.7: contact Last-Name="Beeblebrox" — implicit AND of
-    // class token and attribute query (until a class predicate lifts it).
+    // RFC 2167 §3.3.7: contact Last-Name="Beeblebrox" — leading class token
+    // is unambiguously parsed into `q.class`.
     let q = Query::parse(r#"contact Last-Name="Beeblebrox""#).unwrap();
-    match &q.expr {
-        Expr::And(_, r) => {
-            assert!(matches!(r.as_ref(), Expr::Term(Term::AttrEq { .. })));
-        }
-        _ => panic!("expected implicit AND tree"),
-    }
-    let lifted = q.with_class_if(|t| t == "contact");
-    assert_eq!(lifted.class.as_deref(), Some("contact"));
-    assert!(matches!(lifted.expr, Expr::Term(Term::AttrEq { .. })));
+    assert_eq!(q.class.as_deref(), Some("contact"));
+    assert!(matches!(q.expr, Expr::Term(Term::AttrEq { .. })));
 }

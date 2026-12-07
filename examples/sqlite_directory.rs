@@ -25,6 +25,7 @@
 //! ```
 
 use std::env;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -33,6 +34,7 @@ use rusqlite::{Connection, params};
 use rwhois::Server;
 use rwhois::handler::{QueryHandler, SoaProvider};
 use rwhois::query::{Expr, Query, Term, Value, ValueKind};
+use rwhois::session::Session;
 use rwhois::wire::response::{ResponseWriter, Tag};
 use rwhois::{Error, ResponseCode};
 
@@ -132,20 +134,20 @@ fn push_attr_match(
     };
     let needle = v.text.to_ascii_lowercase();
     match v.kind {
-        ValueKind::Exact | ValueKind::Quoted => {
-            sql.push_str(&format!("LOWER({column}) = ?"));
+        ValueKind::Exact => {
+            let _ = write!(sql, "LOWER({column}) = ?");
             binds.push(needle);
         }
         ValueKind::Prefix => {
-            sql.push_str(&format!("LOWER({column}) LIKE ?"));
+            let _ = write!(sql, "LOWER({column}) LIKE ?");
             binds.push(format!("{needle}%"));
         }
         ValueKind::Suffix => {
-            sql.push_str(&format!("LOWER({column}) LIKE ?"));
+            let _ = write!(sql, "LOWER({column}) LIKE ?");
             binds.push(format!("%{needle}"));
         }
         ValueKind::Substring => {
-            sql.push_str(&format!("LOWER({column}) LIKE ?"));
+            let _ = write!(sql, "LOWER({column}) LIKE ?");
             binds.push(format!("%{needle}%"));
         }
     }
@@ -159,6 +161,7 @@ struct SqliteDirectory {
 impl QueryHandler for SqliteDirectory {
     fn handle<'a>(
         &'a self,
+        session: &'a Session,
         q: &'a Query,
         out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {
@@ -171,6 +174,7 @@ impl QueryHandler for SqliteDirectory {
             return async move { Err(e) }.boxed();
         }
         let class_filter = q.class.clone();
+        let hit_limit = session.hit_limit;
 
         async move {
             let rows = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<(String, i64, String, String)>> {
@@ -210,10 +214,14 @@ impl QueryHandler for SqliteDirectory {
                     "no matches",
                 ));
             }
-            for (class, id, name, email) in rows {
+            for (idx, (class, id, name, email)) in rows.into_iter().enumerate() {
+                if hit_limit > 0 && idx >= hit_limit {
+                    return Err(Error::protocol(ResponseCode::EXCEEDED_MAX_OBJECTS, ""));
+                }
                 out.record_attr(&class, "id", &id.to_string());
                 out.record_attr(&class, "name", &name);
                 out.record_attr(&class, "email", &email);
+                out.blank_line();
             }
             Ok(())
         }
@@ -228,6 +236,7 @@ struct SqliteSoa {
 impl SoaProvider for SqliteSoa {
     fn list<'a>(
         &'a self,
+        _session: &'a Session,
         _areas: &'a [String],
         out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {
@@ -241,9 +250,10 @@ impl SoaProvider for SqliteSoa {
             .map_err(|e| Error::handler(Box::new(e)))?
             .map_err(|e| Error::handler(Box::new(e)))?;
 
-            out.tagged(Tag::Soa, "Authority-Area:example.com");
-            out.tagged(Tag::Soa, "Primary-Server:rwhois.example.com:4321");
-            out.tagged(Tag::Soa, &format!("Records:{count}"));
+            out.tagged(Tag::Soa, "authority:example.com");
+            out.tagged(Tag::Soa, "primary:rwhois.example.com:4321");
+            out.tagged(Tag::Soa, &format!("records:{count}"));
+            out.end_block(Tag::Soa);
             Ok(())
         }
         .boxed()

@@ -1,9 +1,8 @@
 //! Referral-only server: holds no local data; every query is answered with a
 //! `%referral` URL pointing at a downstream rwhois server.
 //!
-//! Demonstrates implementing [`ReferralProvider`] alongside a degenerate
-//! [`QueryHandler`] that simply yields no records (referrals are appended
-//! after the query handler runs).
+//! Demonstrates implementing [`ReferralProvider`] without needing a dummy
+//! [`rwhois::handler::QueryHandler`].
 //!
 //! Run:
 //! ```bash
@@ -17,30 +16,21 @@ use std::env;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use rwhois::Server;
-use rwhois::handler::{QueryHandler, ReferralProvider};
+use rwhois::handler::ReferralProvider;
 use rwhois::query::Query;
+use rwhois::session::Session;
 use rwhois::wire::response::ResponseWriter;
 
-struct Empty;
-impl QueryHandler for Empty {
-    fn handle<'a>(
-        &'a self,
-        _q: &'a Query,
-        _out: &'a mut ResponseWriter,
-    ) -> BoxFuture<'a, rwhois::Result<()>> {
-        async move { Ok(()) }.boxed()
-    }
-}
-
-struct PunntoUpstream {
+struct PuntToUpstream {
     host: String,
     port: u16,
     auth_area: String,
 }
 
-impl ReferralProvider for PunntoUpstream {
+impl ReferralProvider for PuntToUpstream {
     fn referrals<'a>(
         &'a self,
+        _session: &'a Session,
         _q: &'a Query,
         out: &'a mut ResponseWriter,
     ) -> BoxFuture<'a, rwhois::Result<()>> {
@@ -59,8 +49,7 @@ async fn main() -> rwhois::Result<()> {
 
     Server::builder()
         .hostname("referral.example.com")
-        .query_handler(Empty)
-        .referral_provider(PunntoUpstream {
+        .referral_provider(PuntToUpstream {
             host: "rwhois.arin.net".into(),
             port: 4321,
             auth_area: "arin.net".into(),
